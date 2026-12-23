@@ -1,16 +1,20 @@
 import asyncio
 import hashlib
 import html
+import ipaddress
 import json
+import socket
 import logging
 import os
 import re
 import sqlite3
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from difflib import SequenceMatcher
-from urllib.parse import quote, unquote
-from typing import Optional
+from urllib.parse import unquote
+from collections import OrderedDict
+from typing import Iterator, Optional
 
 import aiohttp
 from bs4 import BeautifulSoup
@@ -25,8 +29,10 @@ DB_NAME = os.getenv("DB_NAME", "tracker.db")
 WAIT_SOURCE = 1
 WAIT_SEARCH = 2
 GAMES_PER_PAGE = 5
+searches: OrderedDict[str, str] = OrderedDict()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # Request URLs contain BOT_TOKEN.
 logger = logging.getLogger(__name__)
 
 
@@ -50,8 +56,10 @@ def now() -> str:
     return datetime.now().strftime("%d.%m.%Y %H:%M")
 
 
-def conn() -> sqlite3.Connection:
-    return sqlite3.connect(DB_NAME)
+@contextmanager
+def conn() -> Iterator[sqlite3.Connection]:
+    with closing(sqlite3.connect(DB_NAME)) as db, db:
+        yield db
 
 
 def init_db() -> None:
@@ -98,14 +106,18 @@ def save_new(user_id: int, kind: str, source: str, info: GameInfo, content: str)
         return cursor.lastrowid
 
 
-def update_sub(sub_id: int, info: GameInfo, content: str) -> None:
+def update_sub(row: tuple, info: GameInfo, content: str) -> bool:
     with conn() as db:
-        db.execute("UPDATE subscriptions SET name=?,last_hash=?,last_check=?,metadata_json=? WHERE id=?", (info.title, digest(content), now(), json.dumps(asdict(info)), sub_id))
+        return db.execute(
+            "UPDATE subscriptions SET name=?,last_hash=?,last_check=?,metadata_json=? "
+            "WHERE id=? AND user_id=? AND url=? AND source_type=? AND last_hash IS ?",
+            (info.title, digest(content), now(), json.dumps(asdict(info)), row[0], row[1], row[3], row[4], row[5]),
+        ).rowcount > 0
 
 
-def delete_sub(sub_id: int) -> bool:
+def delete_sub(sub_id: int, user_id: int) -> bool:
     with conn() as db:
-        return db.execute("DELETE FROM subscriptions WHERE id=?", (sub_id,)).rowcount > 0
+        return db.execute("DELETE FROM subscriptions WHERE id=? AND user_id=?", (sub_id, user_id)).rowcount > 0
 
 
 def register_user(user_id: int, chat_id: int) -> None:
@@ -119,7 +131,7 @@ def register_user(user_id: int, chat_id: int) -> None:
 
 def user_chats() -> list[int]:
     with conn() as db:
-        return [row[0] for row in db.execute("SELECT chat_id FROM users")]
+        return [row[0] for row in db.execute("SELECT DISTINCT chat_id FROM users")]
 
 
 def digest(text: str) -> str:
@@ -135,7 +147,7 @@ def styled_button(text: str, *, style: str, callback_data: Optional[str] = None,
 def menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [styled_button("Добавить игру", style="success", callback_data="add")],
-        [InlineKeyboardButton("Мои подписки", callback_data="list"), InlineKeyboardButton("Проверить", callback_data="check")],
+        [InlineKeyboardButton("Общий каталог", callback_data="list"), InlineKeyboardButton("Проверить", callback_data="check")],
         [InlineKeyboardButton("Статистика", callback_data="stats")],
         [InlineKeyboardButton("Справка", callback_data="help")],
     ])
@@ -168,11 +180,34 @@ def sources_menu() -> InlineKeyboardMarkup:
     ])
 
 
+def public_socket(addr_info):
+    # Check the actual connection address, including redirects and IP literals.
+    family, socktype, proto, _, address = addr_info
+    ip = ipaddress.ip_address(address[0])
+    if isinstance(ip, ipaddress.IPv6Address):
+        ip = ip.ipv4_mapped or ip
+    if not ip.is_global or ip.is_multicast or ip.is_reserved or getattr(ip, "is_site_local", False):
+        raise OSError("Non-public destination")
+    return socket.socket(family, socktype, proto)
+
+
+def source_session() -> aiohttp.ClientSession:
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(socket_factory=public_socket),
+                                 cookie_jar=aiohttp.DummyCookieJar())
+
+
 async def get_url(session: aiohttp.ClientSession, url: str) -> Optional[str]:
     try:
         async with session.get(url, headers={"User-Agent": "GameUpdateTracker/1.0"}, timeout=aiohttp.ClientTimeout(total=20)) as response:
-            return await response.text() if response.status == 200 else None
-    except aiohttp.ClientError:
+            if response.status != 200:
+                return None
+            body = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                if len(body) + len(chunk) > 5 * 1024 * 1024:
+                    return None
+                body.extend(chunk)
+            return body.decode(response.charset or "utf-8", errors="replace")
+    except (aiohttp.ClientError, asyncio.TimeoutError, LookupError, UnicodeError):
         return None
 
 
@@ -300,7 +335,8 @@ async def steam(session: aiohttp.ClientSession, app_id: str) -> tuple[GameInfo, 
     if not game.get("success"):
         raise ValueError("Игра с таким AppID не найдена в Steam.")
     data = game["data"]
-    minimum = BeautifulSoup(data.get("pc_requirements", {}).get("minimum", ""), "html.parser").get_text(" ", strip=True)
+    requirements = data.get("pc_requirements")
+    minimum = clean(requirements.get("minimum")) if isinstance(requirements, dict) else ""
     info = GameInfo(
         title=data.get("name", f"Steam {app_id}"),
         description=BeautifulSoup(data.get("short_description", ""), "html.parser").get_text(" ", strip=True) or "Нет описания.",
@@ -314,6 +350,16 @@ async def steam(session: aiohttp.ClientSession, app_id: str) -> tuple[GameInfo, 
         image_url=data.get("header_image", ""),
     )
     news = await get_url(session, f"https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid={app_id}&count=3&maxlength=1000")
+    if news:
+        try:
+            items = json.loads(news)["appnews"]["newsitems"]
+            for item in items:
+                version = extract_version(item.get("title"), item.get("contents"))
+                if version:
+                    info.version = version
+                    break
+        except (ValueError, KeyError, TypeError, AttributeError):
+            logger.warning("Invalid Steam news for %s", app_id)
     return info, raw + (news or "")
 
 
@@ -376,7 +422,7 @@ def row_info(row: tuple) -> GameInfo:
 
 def card(info: GameInfo, status: str, checked: str) -> str:
     fields = [("Статус", status), ("Проверено", checked), ("Версия", info.version), ("Разработчик", info.developer), ("Издатель", info.publisher), ("Дата выхода", info.release_date), ("Жанры", info.genres), ("Платформы", info.platforms), ("Характеристики", info.requirements)]
-    body = "\n".join(f"<b>{name}</b>: {html.escape(clean(value, 650))}" for name, value in fields)
+    body = "\n".join(f"<b>{name}</b>: {html.escape(clean(value, 650 if name == 'Характеристики' else 200))}" for name, value in fields)
     return f"<b>{html.escape(clean(info.title, 120))}</b>\n<blockquote>{html.escape(clean(info.description, 700))}</blockquote>\n{body}\n\n<a href=\"{html.escape(info.source_url, quote=True)}\">Открыть источник</a>"
 
 
@@ -426,16 +472,17 @@ def updates_summary(changes: list[tuple[int, str, str, str, str]]) -> tuple[str,
     for sub_id, title, previous_version, current_version, checked in changes:
         lines.append(
             f"<b>{html.escape(clean(title, 90))}</b>\n"
-            f"Версия: {html.escape(previous_version)} → {html.escape(current_version)}\n"
+            f"Версия: {html.escape(clean(previous_version, 100))} → {html.escape(clean(current_version, 100))}\n"
             f"Дата: {html.escape(checked)}"
         )
         buttons.append([InlineKeyboardButton(clean(title, 45), callback_data=f"view:{sub_id}")])
     return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     register_user(update.effective_user.id, update.effective_chat.id)
     await update.message.reply_text("Панель отслеживания обновлений", reply_markup=menu())
+    return ConversationHandler.END
 
 
 async def show_list(query, user_id: int, page: int = 0, search: str = "") -> None:
@@ -454,10 +501,18 @@ async def show_list(query, user_id: int, page: int = 0, search: str = "") -> Non
     current = rows[page * GAMES_PER_PAGE:(page + 1) * GAMES_PER_PAGE]
     buttons = [[InlineKeyboardButton(clean(row[2], 45), callback_data=f"view:{row[0]}")] for row in current]
     navigation = []
+    # Telegram limits callback_data to 64 bytes, even for Unicode queries.
+    key = ""
+    if search and pages > 1:
+        key = "@" + digest(search)[:24]
+        searches[key] = search
+        searches.move_to_end(key)
+        if len(searches) > 512:
+            searches.popitem(last=False)
     if page > 0:
-        navigation.append(InlineKeyboardButton("Назад", callback_data=f"list:{page - 1}:{quote(search, safe='')}"))
+        navigation.append(InlineKeyboardButton("Назад", callback_data=f"list:{page - 1}:{key}"))
     if page < pages - 1:
-        navigation.append(InlineKeyboardButton("Вперёд", callback_data=f"list:{page + 1}:{quote(search, safe='')}"))
+        navigation.append(InlineKeyboardButton("Вперёд", callback_data=f"list:{page + 1}:{key}"))
     if navigation:
         buttons.append(navigation)
     buttons.append([InlineKeyboardButton("Поиск", callback_data="search")])
@@ -476,44 +531,42 @@ async def show_card(query, sub_id: int, user_id: int) -> None:
         await query.edit_message_text("Подписка не найдена.", reply_markup=menu())
         return
     info = row_info(row)
-    keys = card_keyboard(info, sub_id, can_delete=True)
+    keys = card_keyboard(info, sub_id, can_delete=row[1] == user_id)
     await query.edit_message_text("Карточка игры отправлена отдельным сообщением.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("К общему списку", callback_data="list")]]))
     await send_card(query.message, info, "Отслеживается", row[6] or "Ещё не проверялось", keys)
 
 
-async def inspect(row: tuple, bot, notify: bool) -> tuple[bool, str, str]:
-    sub_id, user_id, _, source, kind, old_hash, _, _ = row
+async def inspect(row: tuple, session: aiohttp.ClientSession) -> tuple[bool, str, str]:
+    source, kind = row[3:5]
     previous_info = row_info(row)
-    async with aiohttp.ClientSession() as session:
-        info, content = await info_for(session, kind, source)
+    info, content = await info_for(session, kind, source)
     previous_version = normalized_version(previous_info.version)
     current_version = normalized_version(info.version)
     changed = bool(previous_version and current_version and previous_version != current_version)
-    update_sub(sub_id, info, content)
-    return changed, previous_info.version, info.version
+    if previous_version and not current_version:
+        info.version = previous_info.version
+    saved = update_sub(row, info, content)
+    return saved and changed, previous_info.version, info.version
 
 
-async def check_user(user_id: int, bot) -> int:
-    changed_rows = await check_all(bot)
-    if changed_rows:
-        text, keyboard = updates_summary(changed_rows)
-        await broadcast_summary(bot, text, keyboard)
+async def check_and_notify(bot) -> int:
+    changed_rows = await check_all()
+    await send_changes(bot, changed_rows)
     return len(changed_rows)
 
 
 check_lock = asyncio.Lock()
 
 
-async def check_all(bot) -> list[tuple[int, str, str, str, str]]:
+async def check_all() -> list[tuple[int, str, str, str, str]]:
     """Один общий проход: каждую игру проверяем один раз, затем рассылаем итог."""
     if check_lock.locked():
-        logger.info("Check skipped: another check is running")
         return []
     changed_rows = []
-    async with check_lock:
+    async with check_lock, source_session() as session:
         for row in subscriptions():
             try:
-                changed, previous_version, current_version = await inspect(row, bot, False)
+                changed, previous_version, current_version = await inspect(row, session)
                 if changed:
                     changed_rows.append((row[0], row[2], previous_version, current_version, now()))
             except Exception as error:
@@ -554,17 +607,26 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         await query.edit_message_text(prompts[kind], reply_markup=InlineKeyboardMarkup([[styled_button("Отмена", style="danger", callback_data="menu")]]))
         return WAIT_SOURCE
     elif data == "search":
-        context.user_data["search_mode"] = True
         await query.edit_message_text("Введите часть названия игры.", reply_markup=InlineKeyboardMarkup([[styled_button("Отмена", style="danger", callback_data="list")]]))
         return WAIT_SEARCH
     elif data == "list":
         await show_list(query, update.effective_user.id)
     elif data.startswith("list:"):
         _, page, search = data.split(":", 2)
-        await show_list(query, update.effective_user.id, int(page), unquote(search))
+        if search.startswith("@"):
+            if search not in searches:
+                await query.edit_message_text("Поиск устарел. Повторите запрос.", reply_markup=menu())
+                return ConversationHandler.END
+            search = searches[search]
+        else:
+            search = unquote(search)
+        await show_list(query, update.effective_user.id, int(page), search)
     elif data == "check":
+        if check_lock.locked():
+            await query.edit_message_text("Проверка уже выполняется.", reply_markup=menu())
+            return ConversationHandler.END
         await query.edit_message_text("Выполняется проверка.")
-        changed = await check_user(update.effective_user.id, context.bot)
+        changed = await check_and_notify(context.bot)
         await query.edit_message_text(f"Проверка завершена. Обновлений: {changed}.", reply_markup=menu())
     elif data == "stats":
         await query.edit_message_text(statistics_text(), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Назад", callback_data="menu")]]))
@@ -572,14 +634,12 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         await show_card(query, int(data.split(":", 1)[1]), update.effective_user.id)
     elif data.startswith("delete:"):
         sub_id = int(data.split(":", 1)[1])
-        row = get_subscription(sub_id)
-        if not row:
-            await query.answer("Игра уже удалена.", show_alert=True)
+        if not delete_sub(sub_id, update.effective_user.id):
+            await query.edit_message_text("Игра удалена или добавлена другим пользователем.", reply_markup=menu())
             return ConversationHandler.END
-        delete_sub(sub_id)
         await show_list(query, update.effective_user.id)
     elif data == "help":
-        await query.edit_message_text("Добавьте игру через меню. Steam использует AppID из ссылки магазина. Для остальных источников вставьте ссылку. Бот показывает последнюю полученную карточку и уведомляет при изменении содержимого.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Назад", callback_data="menu")]]))
+        await query.edit_message_text("Добавьте игру через меню. Steam использует AppID из ссылки магазина. Для остальных источников вставьте ссылку. Бот показывает последнюю полученную карточку и уведомляет при изменении распознанной версии.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Назад", callback_data="menu")]]))
     return ConversationHandler.END
 
 
@@ -591,7 +651,7 @@ async def receive_source(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return ConversationHandler.END
     loading = await update.message.reply_text("Получаю информацию.")
     try:
-        async with aiohttp.ClientSession() as session:
+        async with source_session() as session:
             info, content = await info_for(session, kind, update.message.text.strip())
         sub_id = save_new(update.effective_user.id, kind, update.message.text.strip(), info, content)
         await loading.delete()
@@ -619,19 +679,30 @@ async def receive_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def scheduled_check(context: ContextTypes.DEFAULT_TYPE) -> None:
-    changes = await check_all(context.bot)
-    if not changes:
-        return
-    text, keyboard = updates_summary(changes)
-    await broadcast_summary(context.bot, text, keyboard)
+    await check_and_notify(context.bot)
+
+
+async def send_changes(bot, changes):
+    for offset in range(0, len(changes), 10):
+        text, keyboard = updates_summary(changes[offset:offset + 10])
+        await broadcast_summary(bot, text, keyboard)
 
 
 def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN в .env.")
+    if CHECK_INTERVAL_MINUTES <= 0:
+        raise RuntimeError("Интервал проверки должен быть положительным.")
     init_db()
     app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(ConversationHandler(entry_points=[CallbackQueryHandler(callback, pattern=r"^(add|source:.*|search)$")], states={WAIT_SOURCE: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_source)], WAIT_SEARCH: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_search)]}, fallbacks=[CallbackQueryHandler(callback, pattern=r"^(menu|list)$")]))
+    app.add_handler(ConversationHandler(
+        entry_points=[CallbackQueryHandler(callback, pattern=r"^(add|source:.*|search)$")],
+        states={
+            WAIT_SOURCE: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_source)],
+            WAIT_SEARCH: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_search)],
+        },
+        fallbacks=[CommandHandler(["start", "menu"], start), CallbackQueryHandler(callback)],
+    ))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("menu", start))
     app.add_handler(CallbackQueryHandler(callback))
